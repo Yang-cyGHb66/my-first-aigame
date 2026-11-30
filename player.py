@@ -31,8 +31,12 @@ class Player(Entity):
     """玩家角色类。"""
 
     # -------------------- 构造 --------------------
-    def __init__(self, x, y):
+    def __init__(self, x, y, character_index=0):
         super().__init__(x, y, width=48, height=96)
+
+        # ---- 角色定义（可切换） ----
+        self.character_index = character_index % len(settings.CHARACTERS)
+        self._apply_character(self.character_index)
 
         # ---- 连招相关 ----
         self.combo_count = 0          # 当前连击段数（0-3）
@@ -46,6 +50,60 @@ class Player(Entity):
         self._prev_keys = None
         # ---- 技能冷却，避免一帧内重复触发 ----
         self._skill_cooldown = 0
+
+    # -------------------- 角色切换 --------------------
+    def _apply_character(self, index):
+        """应用角色定义：设置技能类型、配色等。"""
+        self.character_index = index % len(settings.CHARACTERS)
+        char = settings.CHARACTERS[self.character_index]
+        self.character_key = char["key"]
+        self.character_name = char["cname"]
+        self.skill_type = char["skill"]
+        self.skill_name = char["skill_name"]
+        self.body_color = char["body"]
+        self.dark_color = char["dark"]
+        self.accent_color = char["accent"]
+
+    def switch_character(self, index):
+        """
+        切换到指定角色（保留当前 HP/MP/SP 与位置）。
+        返回 True 表示确实切换了（索引不同）。
+        """
+        index = index % len(settings.CHARACTERS)
+        if index == self.character_index:
+            return False
+        self._apply_character(index)
+        # 切换后重置技能冷却与连招，避免残留
+        self._skill_cooldown = 8
+        self.combo_count = 0
+        self.combo_timer = 0
+        # 切换特效
+        if particle_module is not None:
+            try:
+                if hasattr(particle_module, "skill_charge"):
+                    particle_module.skill_charge(self.centerx, self.y + self.height / 2,
+                                                 self.accent_color)
+            except Exception:
+                pass
+                return True
+
+    def next_character(self):
+        """切换到下一个角色。"""
+        return self.switch_character(self.character_index + 1)
+
+    def _handle_character_click(self, pos):
+        """处理角色卡片点击：命中哪个卡片就切换到对应角色。"""
+        try:
+            from ui import ui as _ui
+            # 卡片布局定义在 ui 模块（含 pygame.Rect），延迟导入避免循环
+            import ui as ui_module
+            rects = ui_module.char_card_rects()
+        except Exception:
+            return
+        for i, rect in enumerate(rects):
+            if rect.collidepoint(pos):
+                self.switch_character(i)
+                return
 
     # -------------------- just_pressed 辅助 --------------------
     def _just_pressed(self, keys, *keycodes):
@@ -73,15 +131,32 @@ class Player(Entity):
         使用 just_pressed 处理一次性动作，用 held 处理移动与防御。
         """
         keys = pygame.key.get_pressed()
-        events = pygame.event.get()
+        # 优先使用主循环缓存的事件（main 已消费事件队列），否则自行拉取
+        cached = getattr(self, "_cached_events", None)
+        if cached is not None:
+            events = cached
+            self._cached_events = None
+        else:
+            events = pygame.event.get()
 
-        # ---- 系统级按键：ESC 退出 / R 重开（用事件处理，避免被状态机吞掉） ----
+        # ---- 系统级按键：ESC 退出 / R 重开 / 1-4 切换角色 ----
         for ev in events:
             if ev.type == pygame.KEYDOWN:
                 if ev.key == pygame.K_ESCAPE:
                     pygame.event.post(pygame.event.Event(pygame.QUIT))
                 elif ev.key == pygame.K_r and self.dead:
                     self.respawn()
+                elif ev.key in (pygame.K_1, pygame.K_KP1):
+                    self.switch_character(0)
+                elif ev.key in (pygame.K_2, pygame.K_KP2):
+                    self.switch_character(1)
+                elif ev.key in (pygame.K_3, pygame.K_KP3):
+                    self.switch_character(2)
+                elif ev.key in (pygame.K_4, pygame.K_KP4):
+                    self.switch_character(3)
+            elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
+                # 点击左上角角色卡片切换角色
+                self._handle_character_click(ev.pos)
 
         # ---- 方向键 / 奔跑 ----
         left = self._held(keys, pygame.K_a, pygame.K_LEFT)
@@ -164,10 +239,10 @@ class Player(Entity):
     # -------------------- 技能释放 --------------------
     def release_skill(self):
         """
-        释放技能：
+        释放当前角色的专属技能：
             1. 检查 MP 是否足够（>= SKILL_MP_COST）
             2. 消耗 MP
-            3. 在身前生成能量弹（速度 12，方向为 facing）
+            3. 按 skill_type 生成对应弹体（元气弹 / 光刃 / 火球 / 冰冻弹）
             4. 播放发射粒子特效
         返回：
             True 表示释放成功
@@ -175,45 +250,63 @@ class Player(Entity):
         if not self.use_mp(settings.SKILL_MP_COST):
             return False
 
-        # 能量弹生成位置：身前胸口高度
+        # 弹体生成位置：身前胸口高度
         spawn_x = self.x + (self.width if self.facing == 1 else -30)
         spawn_y = self.y + self.height * 0.35
 
-                # 通过 projectile 模块生成能量弹（缺失时跳过但仍消耗 MP）
-        # 注意：必须使用 EnergyBall —— Projectile 基类不接受 direction/speed 参数
         if projectile_module is not None:
-            ball_cls = getattr(projectile_module, "EnergyBall", None)
-            if ball_cls is not None:
-                try:
-                    proj = ball_cls(
-                        spawn_x, spawn_y,
-                        direction=self.facing,
-                        speed=12,
-                        damage=settings.DMG_SKILL,
-                        owner=self,
-                    )
-                    # 注册：优先加入弹道管理器（统一更新/碰撞/绘制）
-                    manager = getattr(self, "projectile_manager", None)
-                    if manager is not None and hasattr(manager, "add"):
-                        manager.add(proj)
-                    else:
-                        registry = getattr(projectile_module, "PROJECTILES", None)
-                        if isinstance(registry, list):
-                            registry.append(proj)
-                except Exception:
-                    pass
+            proj = self._create_skill_projectile(spawn_x, spawn_y)
+            if proj is not None:
+                manager = getattr(self, "projectile_manager", None)
+                if manager is not None and hasattr(manager, "add"):
+                    manager.add(proj)
+                else:
+                    registry = getattr(projectile_module, "PROJECTILES", None)
+                    if isinstance(registry, list):
+                        registry.append(proj)
 
         # 发射粒子特效
         if particle_module is not None:
             try:
-                if hasattr(particle_module, "spawn_skill"):
-                    particle_module.spawn_skill(spawn_x, spawn_y, self.facing)
+                if hasattr(particle_module, "skill_charge"):
+                    particle_module.skill_charge(spawn_x, spawn_y, self.accent_color)
                 elif hasattr(particle_module, "spawn"):
                     particle_module.spawn(spawn_x, spawn_y)
             except Exception:
                 pass
 
         return True
+
+    def _create_skill_projectile(self, spawn_x, spawn_y):
+        """按当前角色 skill_type 创建对应弹体实例（失败返回 None）。"""
+        pm = projectile_module
+        if pm is None:
+            return None
+        try:
+            if self.skill_type == "light":
+                cls = getattr(pm, "LightCrescent", None)
+                if cls is not None:
+                    return cls(spawn_x, spawn_y, direction=self.facing,
+                               speed=18, owner=self)
+            elif self.skill_type == "fire":
+                cls = getattr(pm, "Fireball", None)
+                if cls is not None:
+                    return cls(spawn_x, spawn_y, direction=self.facing,
+                               speed=10, owner=self)
+            elif self.skill_type == "ice":
+                cls = getattr(pm, "IceShard", None)
+                if cls is not None:
+                    return cls(spawn_x, spawn_y, direction=self.facing,
+                               speed=14, owner=self)
+            else:
+                # 默认：元气弹
+                cls = getattr(pm, "EnergyBall", None)
+                if cls is not None:
+                    return cls(spawn_x, spawn_y, direction=self.facing,
+                               speed=12, damage=settings.DMG_SKILL, owner=self)
+        except Exception:
+            return None
+        return None
 
     # -------------------- 攻击判定框 --------------------
     def get_hitbox(self):
@@ -291,12 +384,12 @@ class Player(Entity):
 
     # -------------------- 绘制 --------------------
     def get_body_color(self):
-        """玩家主体颜色。"""
-        return settings.PLAYER_BODY
+        """玩家主体颜色（随角色变化）。"""
+        return self.body_color
 
     def get_dark_color(self):
-        """玩家暗部颜色。"""
-        return settings.PLAYER_DARK
+        """玩家暗部颜色（随角色变化）。"""
+        return self.dark_color
 
     def draw(self, surface):
         """绘制玩家：基础人形 + 头顶三属性条 + 防御盾 + 攻击武器。"""
@@ -372,7 +465,7 @@ class Player(Entity):
         shoulder_y = int(self.y + self.height * 0.32)
 
         if phase == "active":
-            color = settings.WHITE
+            color = self.accent_color
             length = 70 if self.combo_count >= 3 else 55
         elif phase == "startup":
             color = (200, 200, 200)
