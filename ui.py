@@ -67,6 +67,35 @@ def lerp_color(c1, c2, t):
 
 
 # ============================================================
+# 角色切换面板布局（绘制与点击检测共用）
+# ============================================================
+# 左上角一排小方块，每个代表一个可切换角色
+CHAR_PANEL_X = 14
+CHAR_PANEL_Y = 14
+CHAR_CARD_W = 54
+CHAR_CARD_H = 40
+CHAR_CARD_GAP = 8
+CHAR_CARD_COUNT = len(settings.CHARACTERS)
+
+
+def char_card_rects():
+    """
+    返回每个角色卡片的 pygame.Rect 列表（屏幕坐标）。
+    UI 绘制与点击命中检测都调用本函数，保证一致。
+    """
+    rects = []
+    for i in range(CHAR_CARD_COUNT):
+        x = CHAR_PANEL_X + i * (CHAR_CARD_W + CHAR_CARD_GAP)
+        rects.append(pygame.Rect(x, CHAR_PANEL_Y, CHAR_CARD_W, CHAR_CARD_H))
+    return rects
+
+
+def char_panel_bottom():
+    """角色面板底部 y（供玩家属性条下移，避免重叠）。"""
+    return CHAR_PANEL_Y + CHAR_CARD_H
+
+
+# ============================================================
 # UI 类
 # ============================================================
 class UI:
@@ -156,16 +185,20 @@ class UI:
         draw_text_shadow(surface, self.font_small, value_text,
                          settings.WHITE, (vx, vy))
 
-    # -------------------- 2. 玩家 UI --------------------
+        # -------------------- 2. 玩家 UI --------------------
     def draw_player_ui(self, surface, player):
         """
-        左上角绘制玩家三条大属性条。
+        左上角绘制玩家三条大属性条 + 角色切换面板。
         参数：
             surface 目标 surface
             player  玩家实体（需有 hp/mp/sp 及上限）
         """
-        x = 14
-        y = 14
+        # 先画角色切换面板（最顶部）
+        self.draw_character_panel(surface, player)
+
+        # 属性条下移到角色面板下方
+        x = CHAR_PANEL_X
+        y = char_panel_bottom() + 14
         w = 200
         h = 18
         gap = 6
@@ -176,6 +209,61 @@ class UI:
                              player.mp, player.mp_max, settings.MP_BLUE, "MP")
         self.draw_health_bar(surface, x, y + (h + gap) * 2, w, h,
                              player.sp, player.sp_max, settings.SP_YELLOW, "SP")
+
+    # -------------------- 2b. 角色切换面板 --------------------
+    def draw_character_panel(self, surface, player):
+        """
+        左上角绘制可点击的角色切换卡片：
+            - 每个卡片显示角色配色、序号、技能名
+            - 当前角色高亮描边
+        参数：
+            surface 目标 surface
+            player  拥有 character_index 的玩家实体
+        """
+        self._ensure_fonts()
+        current_idx = getattr(player, "character_index", 0)
+        rects = char_card_rects()
+
+        for i, rect in enumerate(rects):
+            char = settings.CHARACTERS[i]
+            is_active = (i == current_idx)
+
+            # 卡片底色：角色主色（当前角色更亮）
+            panel = pygame.Surface((rect.width, rect.height), pygame.SRCALPHA)
+            base_alpha = 230 if is_active else 150
+            panel.fill((*char["body"][:3], base_alpha))
+            surface.blit(panel, rect.topleft)
+
+            # 边框：当前角色用白色粗边 + 强调色
+            if is_active:
+                pygame.draw.rect(surface, settings.WHITE, rect, 2)
+                pygame.draw.rect(surface, char["accent"], rect.inflate(-6, -6), 1)
+            else:
+                pygame.draw.rect(surface, settings.DARK_GRAY, rect, 1)
+
+            # 序号（左上角）
+            draw_text_shadow(surface, self.font_small,
+                             str(i + 1), settings.WHITE,
+                             (rect.x + 4, rect.y + 2))
+
+            # 技能名（卡片中下部，小字；中文可能缺字则降级为英文 key）
+            label = char.get("cname", char["key"])
+            ts = self.font_small.render(label, True, settings.WHITE)
+            if ts.get_width() > rect.width - 4:
+                # 用 key 缩写兜底
+                label = char["key"][:4]
+                ts = self.font_small.render(label, True, settings.WHITE)
+            lx = rect.x + (rect.width - ts.get_width()) // 2
+            ly = rect.y + rect.height - ts.get_height() - 1
+            draw_text_shadow(surface, self.font_small, label,
+                             settings.WHITE, (lx, ly))
+
+        # 面板下方提示当前技能
+        if player is not None:
+            hint = f"当前：{getattr(player, 'skill_name', '')}（1-4 切换）"
+            draw_text_shadow(surface, self.font_small, hint,
+                             (230, 230, 230),
+                             (CHAR_PANEL_X, char_panel_bottom() + 1))
 
     # -------------------- 3. 敌人 / 波次 UI --------------------
     def draw_enemy_ui(self, surface, enemy_manager):
@@ -356,12 +444,12 @@ class UI:
             surface 目标 surface
         """
         lines = [
-            "A/D 移动    W 跳跃    Shift 奔跑",
-            "J 攻击    L 技能    S 防御    R 重开",
+            "A/D 移动   W 跳跃   Shift 奔跑   S 防御",
+            "J 攻击   L 技能   R 重开   1-4/点击左上角 换角色",
         ]
         line_h = self.font_small.get_height()
         padding = 6
-        panel_w = 260
+        panel_w = 360
         panel_h = line_h * len(lines) + padding * 2
         panel_x = 10
         panel_y = settings.HEIGHT - panel_h - 10
