@@ -227,11 +227,21 @@ class Enemy(Entity):
             super().update()
             return
 
-        # ---------- AI 计时 ----------
+                # ---------- AI 计时 ----------
         self.ai_timer -= 1
         if self.ai_timer <= 0:
             self.ai_timer = self.DECISION_INTERVAL
             self._decide(player)
+
+        # ---------- 冰冻：无法行动，速度清零，跳过 AI 执行 ----------
+        if self.is_frozen():
+            self.vx = 0
+            self.ai_action = "idle"
+            super().update()
+            self.hitbox = self.get_hitbox()
+            if self.hp <= 0 and not self.dead:
+                self._go_dead()
+            return
 
         # ---------- 执行当前行为 ----------
         self._execute_action(player)
@@ -271,21 +281,48 @@ class Enemy(Entity):
         self.ai_action = "idle"
         self.state_machine.change_state(states.IdleState)
 
-    # -------------------- 绘制 --------------------
+        # -------------------- 绘制 --------------------
     def get_body_color(self):
+        # 冰冻时泛蓝白，灼烧时泛橙
+        if self.is_frozen():
+            return (150, 210, 245)
+        if self.burn_timer > 0:
+            return (245, 150, 70)
         return settings.ENEMY_BODY
 
     def get_dark_color(self):
+        if self.is_frozen():
+            return (100, 160, 210)
+        if self.burn_timer > 0:
+            return (190, 90, 40)
         return settings.ENEMY_DARK
 
     def draw(self, surface):
-        """绘制敌人：基础人形 + 头顶 HP 条 + 死亡旋转淡出。"""
+        """绘制敌人：基础人形 + 头顶 HP 条 + 死亡旋转淡出 + 状态效果。"""
         if self.dead:
             self._draw_dead_fade(surface)
             return
 
         super().draw(surface)
         self._draw_hp_bar(surface)
+
+        # 冰冻：绘制半透明冰晶外壳
+        if self.is_frozen():
+            self._draw_freeze_overlay(surface)
+                # 灼烧：头顶飘火星
+        if self.burn_timer > 0:
+            import random as _r
+            ex = int(self.centerx + _r.randint(-10, 10))
+            ey = int(self.y + _r.randint(0, self.height))
+            pygame.draw.circle(surface, (255, 160, 40), (ex, ey), 2)
+
+    def _draw_freeze_overlay(self, surface):
+        """冰冻外壳：半透明淡蓝矩形包住角色。"""
+        overlay = pygame.Surface((self.width + 6, self.height + 6), pygame.SRCALPHA)
+        overlay.fill((160, 220, 255, 70))
+        pygame.draw.rect(overlay, (200, 240, 255, 200),
+                         (0, 0, self.width + 6, self.height + 6), 2, border_radius=6)
+        surface.blit(overlay, (int(self.x) - 3, int(self.y) - 3))
 
     def _draw_hp_bar(self, surface):
         """
