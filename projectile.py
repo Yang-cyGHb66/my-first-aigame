@@ -343,7 +343,216 @@ class Arrow(Projectile):
 
 
 # ============================================================
-# 四、弹道管理器
+# 四、光刃（穿透型切割）
+# ============================================================
+class LightCrescent(Projectile):
+    """
+    光刃：高速飞行的月牙光刃。
+        - 穿透：命中后不消失，可击中多名敌人（Manager 需为其放行穿透）
+        - 视觉：月牙形（两段圆弧），带高光拖尾
+    """
+    PIERCE = True   # 供 Manager 判断是否穿透
+
+    def __init__(self, x, y, direction=1, speed=18, damage=None, owner=None):
+        super().__init__(
+            x=x, y=y,
+            vx=direction * speed, vy=0.0,
+            radius=16,
+            damage=damage if damage is not None else settings.DMG_LIGHT_BLADE,
+            owner=owner,
+            lifetime=45,
+            color=(180, 255, 250),
+        )
+        self.direction = direction
+        self._spin = 0.0
+        self._hit_ids = set()   # 已命中的目标 id（穿透去重）
+
+    def update(self):
+        super().update()
+        self._spin = (self._spin + 40) % 360
+        if self.active and particle_module is not None:
+            sp = getattr(particle_module, "spawn_trail", None)
+            if sp is not None:
+                try:
+                    sp(self.x, self.y, self.color)
+                except Exception:
+                    pass
+
+    def draw(self, surface):
+        """绘制月牙：大白弧 + 内层亮弧。"""
+        cx, cy = int(self.x), int(self.y)
+        r = self.radius
+        # 外层月牙：一段较粗的圆弧
+        rect = pygame.Rect(cx - r, cy - r, r * 2, r * 2)
+        start = 30 + (self._spin % 360)
+        pygame.draw.arc(surface, self.color, rect, math.radians(start),
+                        math.radians(start + 250), 6)
+        # 内层亮弧
+        rect2 = pygame.Rect(cx - r + 4, cy - r + 4, (r - 4) * 2, (r - 4) * 2)
+        pygame.draw.arc(surface, settings.WHITE, rect2, math.radians(start),
+                        math.radians(start + 250), 3)
+
+    def on_hit(self, target):
+        """穿透命中：造成伤害但不失效；同一目标只结算一次。"""
+        if target is None:
+            return
+        if id(target) in self._hit_ids:
+            return
+        self._hit_ids.add(id(target))
+        target.take_damage(self.damage, attacker=self.owner, knockback=False)
+        if particle_module is not None:
+            burst = getattr(particle_module, "spawn_burst", None)
+            if burst is not None:
+                try:
+                    burst(self.x, self.y, count=4, color=self.color)
+                except Exception:
+                    pass
+
+
+# ============================================================
+# 五、火球（抛射 + 爆炸 AoE + 灼烧）
+# ============================================================
+class Fireball(Projectile):
+    """
+    火球：
+        - 受重力抛物线飞行
+        - 命中时产生 AoE 爆炸：对范围内所有敌人造成伤害并施加灼烧
+    """
+    PIERCE = False
+
+    def __init__(self, x, y, direction=1, speed=10, damage=None, owner=None):
+        super().__init__(
+            x=x, y=y,
+            vx=direction * speed, vy=-4.0,
+            radius=13,
+            damage=damage if damage is not None else settings.DMG_FIREBALL,
+            owner=owner,
+            lifetime=90,
+            color=(255, 150, 40),
+        )
+        self.direction = direction
+        self._angle = 0.0
+
+    def update(self):
+        # 受重力（抛物线）
+        self.vy += 0.4
+        super().update()
+        self._angle = (self._angle + 15) % 360
+        if self.active and particle_module is not None:
+            sp = getattr(particle_module, "spawn_trail", None)
+            if sp is not None:
+                try:
+                    sp(self.x, self.y, self.color)
+                except Exception:
+                    pass
+
+    def draw(self, surface):
+        """火球：橙色光晕 + 实心核 + 亮心。"""
+        cx, cy = int(self.x), int(self.y)
+        r = self.radius
+        glow = pygame.Surface((r * 4, r * 4), pygame.SRCALPHA)
+        pygame.draw.circle(glow, (255, 120, 30, 90), (r * 2, r * 2), int(r * 1.9))
+        surface.blit(glow, (cx - r * 2, cy - r * 2))
+        pygame.draw.circle(surface, self.color, (cx, cy), r)
+        pygame.draw.circle(surface, (255, 230, 120), (cx, cy), max(3, r // 2))
+
+    def on_hit(self, target):
+        """命中：主目标受直击伤害，随后爆炸对范围敌人 AoE + 灼烧。"""
+        # 主目标直击伤害
+        if target is not None:
+            target.take_damage(self.damage, attacker=self.owner, knockback=True)
+
+        # 爆炸 AoE：对周围敌人造成范围伤害 + 灼烧
+        self._explode()
+
+        # 特效
+        if particle_module is not None:
+            burst = getattr(particle_module, "spawn_burst", None)
+            if burst is not None:
+                try:
+                    burst(self.x, self.y, count=16, color=(255, 150, 40))
+                except Exception:
+                    pass
+        self._shake(6, frames=6)
+
+    def _explode(self):
+        """对爆炸半径内的敌人造成 AoE 伤害与灼烧。"""
+        radius = settings.FIREBALL_AOE_RADIUS
+        cx, cy = self.x, self.y
+        # 从全局弹道列表拿不到敌人，改为在所有已知实体里找（通过 owner 的 world 不便），
+        # 这里交给 Manager 层：见 ProjectileManager.update 中的爆炸广播。
+        # 为避免强耦合，本方法仅做视觉；实际 AoE 由 Manager 调 apply_explosion 处理。
+        self._aoe_center = (cx, cy)
+        self._aoe_radius = radius
+        self._aoe_damage = settings.DMG_FIREBALL_AOE
+
+
+# ============================================================
+# 六、冰冻弹（命中施加减速/冰冻）
+# ============================================================
+class IceShard(Projectile):
+    """
+    冰冻弹：
+        - 高速直线飞行
+        - 命中时对目标施加强制冰冻（无法行动）
+    """
+    PIERCE = False
+
+    def __init__(self, x, y, direction=1, speed=14, damage=None, owner=None):
+        super().__init__(
+            x=x, y=y,
+            vx=direction * speed, vy=0.0,
+            radius=10,
+            damage=damage if damage is not None else settings.DMG_ICE,
+            owner=owner,
+            lifetime=70,
+            color=(170, 230, 255),
+        )
+        self.direction = direction
+
+    def update(self):
+        super().update()
+        if self.active and particle_module is not None:
+            sp = getattr(particle_module, "spawn_trail", None)
+            if sp is not None:
+                try:
+                    sp(self.x, self.y, self.color)
+                except Exception:
+                    pass
+
+    def draw(self, surface):
+        """冰冻弹：淡蓝光晕 + 六角冰晶感（用多边形近似）。"""
+        cx, cy = int(self.x), int(self.y)
+        r = self.radius
+        glow = pygame.Surface((r * 4, r * 4), pygame.SRCALPHA)
+        pygame.draw.circle(glow, (170, 230, 255, 80), (r * 2, r * 2), int(r * 1.9))
+        surface.blit(glow, (cx - r * 2, cy - r * 2))
+        pygame.draw.circle(surface, self.color, (cx, cy), r)
+        pygame.draw.circle(surface, settings.WHITE, (cx, cy), max(3, r // 2))
+        # 四周小刺（冰晶）
+        for i in range(6):
+            ang = math.radians(i * 60 + self.x * 0.5)
+            ex = cx + int(math.cos(ang) * (r + 4))
+            ey = cy + int(math.sin(ang) * (r + 4))
+            pygame.draw.line(surface, self.color, (cx, cy), (ex, ey), 2)
+
+    def on_hit(self, target):
+        """命中：伤害 + 冰冻。"""
+        if target is not None:
+            target.take_damage(self.damage, attacker=self.owner, knockback=True)
+            if hasattr(target, "apply_freeze"):
+                target.apply_freeze()
+        if particle_module is not None:
+            burst = getattr(particle_module, "spawn_burst", None)
+            if burst is not None:
+                try:
+                    burst(self.x, self.y, count=10, color=self.color)
+                except Exception:
+                    pass
+
+
+# ============================================================
+# 七、弹道管理器
 # ============================================================
 class ProjectileManager:
     """
@@ -373,27 +582,37 @@ class ProjectileManager:
             PROJECTILES.append(projectile)
         return projectile
 
-    # -------------------- 更新 --------------------
+        # -------------------- 更新 --------------------
     def update(self, entities):
         """
         更新所有弹道并做碰撞检测。
         参数：
             entities: 可碰撞实体列表（玩家、敌人等），需提供 hurtbox 与 take_damage
+
+        穿透（PIERCE=True，如光刃）：命中后不失效，可继续命中其它目标；
+            通过弹体自身 _hit_ids 对同一目标去重。
+        爆炸（如火球）：命中后由 on_hit 标记 _aoe_center/_aoe_radius，
+            Manager 在此对各实体应用 AoE 伤害 + 灼烧。
         """
         for proj in list(self.projectiles):
             # 已失效的弹道：跳过但先保留，clear() 负责移除
             if not proj.active:
+                # 已失效的火球若尚未结算 AoE，先补结算
+                self._resolve_pending_aoe(proj, entities)
                 continue
 
             # 1) 移动与生命周期
             proj.update()
 
-            # 更新后如果已失效（出屏/超时），直接跳过碰撞
+            # 更新后如果已失效（出屏/超时）且是火球落地，也应结算 AoE
             if not proj.active:
+                self._resolve_pending_aoe(proj, entities)
                 continue
 
             # 2) 碰撞检测
+            is_pierce = getattr(proj, "PIERCE", False)
             proj_rect = proj.rect
+            hit_any = False
             for entity in entities:
                 # 跳过自身发射者
                 if entity is proj.owner:
@@ -401,16 +620,49 @@ class ProjectileManager:
                 # 跳过已死亡实体
                 if getattr(entity, "dead", False):
                     continue
-                # 跳过无 hurtbox 的对象
                 hurtbox = getattr(entity, "hurtbox", None)
                 if hurtbox is None:
                     continue
 
-                # 命中判定：包围盒与受击框相交即算命中
                 if proj_rect.colliderect(hurtbox):
-                    proj.on_hit(entity)     # 造成伤害 / 播放特效
-                    proj.active = False     # 标记失效
-                    break                   # 一个弹道只命中一个目标
+                    proj.on_hit(entity)
+                    hit_any = True
+                    if not is_pierce:
+                        proj.active = False
+                        break
+                    # 穿透：继续检查其它实体（on_hit 内部按 id 去重）
+
+            # 3) 火球 AoE 结算（若本次命中触发了爆炸）
+            self._resolve_pending_aoe(proj, entities)
+
+    def _resolve_pending_aoe(self, proj, entities):
+        """若弹体（火球）已登记爆炸中心，则对范围内实体施加 AoE 伤害与灼烧。"""
+        center = getattr(proj, "_aoe_center", None)
+        if center is None:
+            return
+        radius = getattr(proj, "_aoe_radius", 0)
+        aoe_dmg = getattr(proj, "_aoe_damage", 0)
+        # 清除标记，避免重复结算
+        proj._aoe_center = None
+
+        cx, cy = center
+        for entity in entities:
+            if entity is proj.owner:
+                continue
+            if getattr(entity, "dead", False):
+                continue
+            hurtbox = getattr(entity, "hurtbox", None)
+            if hurtbox is None:
+                continue
+            # 实体中心到爆炸中心距离
+            ex = hurtbox.centerx
+            ey = hurtbox.centery
+            if math.hypot(ex - cx, ey - cy) <= radius:
+                # AoE 伤害（无击退）
+                entity.take_damage(aoe_dmg, attacker=proj.owner, knockback=False)
+                # 灼烧
+                if hasattr(entity, "apply_burn"):
+                    entity.apply_burn()
 
     # -------------------- 绘制 --------------------
     def draw(self, surface):
@@ -467,3 +719,27 @@ def spawn_arrow(x, y, vx=8.0, vy=0.0, owner=None):
     arrow = Arrow(x, y, vx=vx, vy=vy, owner=owner)
     get_manager().add(arrow)
     return arrow
+
+
+def spawn_light_crescent(x, y, direction, owner, speed=18, damage=None):
+    """便捷：生成一道光刃并注册。"""
+    p = LightCrescent(x, y, direction=direction, speed=speed,
+                      damage=damage, owner=owner)
+    get_manager().add(p)
+    return p
+
+
+def spawn_fireball(x, y, direction, owner, speed=10, damage=None):
+    """便捷：生成一颗火球并注册。"""
+    p = Fireball(x, y, direction=direction, speed=speed,
+                 damage=damage, owner=owner)
+    get_manager().add(p)
+    return p
+
+
+def spawn_ice_shard(x, y, direction, owner, speed=14, damage=None):
+    """便捷：生成一枚冰冻弹并注册。"""
+    p = IceShard(x, y, direction=direction, speed=speed,
+                 damage=damage, owner=owner)
+    get_manager().add(p)
+    return p
