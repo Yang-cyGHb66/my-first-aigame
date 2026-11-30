@@ -59,6 +59,10 @@ class Entity:
         # 计时器
         self.hitstun_timer = 0          # 受击硬直
         self.invincible_timer = 0       # 无敌帧
+        # ---- 状态效果（灼烧 / 冰冻） ----
+        self.burn_timer = 0             # 灼烧剩余帧数
+        self.burn_tick = 0              # 灼烧伤害结算计时
+        self.freeze_timer = 0           # 冰冻剩余帧数（期间无法行动）
         # 攻击判定框（由状态机 spawn_hitbox 生成）
         self.hitbox = None
         # 动画帧计数器（驱动腿部摆动等）
@@ -219,6 +223,46 @@ class Entity:
             except Exception:
                 pass
 
+    # -------------------- 状态效果 --------------------
+    def apply_burn(self, duration=None, tick_damage=None):
+        """施加灼烧：持续 duration 帧，每 BURN_TICK_INTERVAL 帧造成一次伤害。"""
+        duration = duration if duration is not None else settings.BURN_DURATION
+        self.burn_timer = max(self.burn_timer, duration)
+        self._burn_tick_damage = tick_damage if tick_damage is not None else settings.BURN_TICK_DAMAGE
+        if self.burn_tick <= 0:
+            self.burn_tick = settings.BURN_TICK_INTERVAL
+
+    def apply_freeze(self, duration=None):
+        """施加冰冻：持续 duration 帧，期间无法行动（速度清零由 AI/状态层处理）。"""
+        duration = duration if duration is not None else settings.FREEZE_DURATION
+        self.freeze_timer = max(self.freeze_timer, duration)
+
+    def is_frozen(self):
+        """是否处于冰冻状态。"""
+        return self.freeze_timer > 0
+
+    def _tick_status_effects(self):
+        """推进灼烧与冰冻计时；灼烧周期性扣血。"""
+        # 灼烧
+        if self.burn_timer > 0:
+            self.burn_timer -= 1
+            self.burn_tick -= 1
+            if self.burn_tick <= 0:
+                self.burn_tick = settings.BURN_TICK_INTERVAL
+                dmg = getattr(self, "_burn_tick_damage", settings.BURN_TICK_DAMAGE)
+                if not self.dead and self.hp > 0:
+                    self.hp = max(0, self.hp - dmg)
+                    self._spawn_hit_particles(None, blocked=False)
+                    if self.hp <= 0:
+                        self._go_dead()
+        else:
+            self.burn_tick = 0
+
+        # 冰冻
+        if self.freeze_timer > 0:
+            self.freeze_timer -= 1
+
+
     # -------------------- 属性操作 --------------------
     def heal(self, amount):
         """恢复 HP，不超过上限。返回实际恢复量。"""
@@ -271,12 +315,15 @@ class Entity:
         if self.hitstun_timer > 0:
             self.hitstun_timer -= 1
         if getattr(self, "_hitstun_timer", 0) != self.hitstun_timer:
-            # 以双方较大值为准，避免互相覆盖丢失
+                        # 以双方较大值为准，避免互相覆盖丢失
             self._hitstun_timer = self.hitstun_timer
 
         # 无敌帧递减
         if self.invincible_timer > 0:
             self.invincible_timer -= 1
+
+        # 状态效果：灼烧（周期性伤害）+ 冰冻（限制行动）递减
+        self._tick_status_effects()
 
         # 物理
         self.move()
